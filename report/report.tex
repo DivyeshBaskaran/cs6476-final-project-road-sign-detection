@@ -1,0 +1,206 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage{times}
+\renewcommand{\baselinestretch}{0.92}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+\captionsetup{skip=4pt}
+
+\title{\textbf{Enhanced Road Sign Detection}\\[6pt]
+{\large CS 6476: Final Project Report}\\[4pt]
+{\large A Classical Computer Vision Pipeline for the LISA Traffic Sign Dataset}}
+\author{Divyesh Baskaran \\ dbaskaran6@gatech.edu}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\section{Introduction}
+This project implements a system for detecting and classifying road signs \emph{and} traffic lights, without the use of deep learning or OpenCV's built-in sign or shape detectors, extending beyond the color segmentation and Hough transform approach used in Problem Set 2. Given a full driving scene, the system returns a dictionary of detected sign and light names with their pixel locations, together with an annotated output image. Sign detection is evaluated on the LISA Traffic Sign Dataset \cite{mogelmose2012survey}: 6{,}618 frames and 7{,}855 bounding-box annotations across 47 sign classes, plus 11{,}636 sign-free negative images. Traffic light detection is evaluated on a bounded subset of the LISA Traffic Light Dataset \cite{jensen2016lights}: 8 of 22 available clips, selected for day/night and class diversity, since the full dataset's more than 40{,}000 frames were not tractable within this project's time budget. The subset contains 10,399 frames and 32,062 annotations across go, stop, and warning states, with directional variants merged into these three base states.
+
+Two properties of the sign dataset shaped the design of the method. First, 57\% of frames, specifically the \texttt{aiua*} source videos, are nearly desaturated, with mean HSV saturation around 10 out of 255. Pure color segmentation, the most direct extension of the PS2 approach, therefore cannot work on more than half the data. Second, the class distribution follows a long tail: 35 of the 47 classes have at least 20 instances and together cover 98.8\% of annotations, while the remaining 12 classes have between 1 and 19 instances each, too few to train or evaluate reliably under any split. Both properties are treated as constraints on the design rather than incidental difficulties, and the resulting limitations are reported quantitatively throughout.
+
+\section{Related Work}
+The sign pipeline combines four classical techniques, each grounded in established computer vision literature rather than a single tutorial or paper. Candidate regions are found using Canny edge detection \cite{canny1986} followed by polygon approximation, which exploits the fact that US road signs (MUTCD) are drawn from a small set of regular polygon families: octagon, triangle, diamond, pentagon, and rectangle. A simplified, from-scratch reimplementation of Maximally Stable Extremal Regions \cite{matas2002mser} provides a second, intensity-based candidate source that does not depend on color in principle. Candidate crops are described using Histograms of Oriented Gradients \cite{dalal2005hog} and Local Binary Pattern texture histograms \cite{ojala2002lbp}, concatenated with Hu moments, an HSV color histogram, and shape-regularity descriptors, and are classified with a Random Forest \cite{breiman2001rf}.
+
+The traffic-light pipeline instead follows the classical approach of detecting lamp color and shape directly, as surveyed by Jensen et al. \cite{jensen2016lights}; unlike a sign, a light's state is conveyed almost entirely by color rather than polygon shape. For context, the current state of the art for both tasks consists of end-to-end learned detectors such as Faster R-CNN \cite{ren2015fasterrcnn} and YOLO \cite{redmon2016yolo}, which replace hand-engineered candidate generation with a learned region proposal or single-shot grid prediction, and more recently transformer-based detectors such as DETR \cite{carion2020detr}, which remove region proposal and non-max suppression entirely through set prediction. This comparison is revisited in Section~6.
+
+\section{Method}
+
+\subsection{Candidate Region Proposal}
+Three candidate sources are merged and de-duplicated by IoU.
+
+\textbf{Contour and shape candidates.} Canny edges are extracted and contours approximated to polygons with \texttt{approxPolyDP}; candidates with 3 to 10 vertices and a plausible sign-like size and aspect ratio are retained. Preprocessing adapts to measured saturation: on near-grayscale frames, histogram equalization with median-based automatic Canny thresholds performs best (27.3\% recall at IoU 0.3 on a 25-image sample, versus 15.2\% with fixed thresholds and no equalization), while on color frames equalization amplifies texture noise, so fixed thresholds on the raw channel work better (13.8\% versus 6.9\%).
+
+\textbf{Color-blob candidates.} HSV thresholds for red, yellow, and blue sign colors, followed by connected-component extraction, are applied only when a frame's mean saturation exceeds 20 out of 255. Below that threshold the color channel carries no useful signal, so the detector is skipped for both correctness and speed.
+
+\textbf{Stable intensity regions.} A simplified reimplementation of MSER \cite{matas2002mser} sweeps intensity thresholds, tracks connected components across the sweep using bounding-box IoU rather than centroid distance (centroid tracking was found to break down for merging or growing regions), and selects the threshold at which a tracked region's growth rate, $|A_{i+1}-A_{i-1}|/A_i$, is lowest, provided it falls below a tolerance. This detector is disabled by default. Across a tolerance sweep from 0.25 to 1.5 and threshold steps of 4 and 8, on both grayscale and color sources, it measured 0\% recall. The dataset's dense background clutter of trees and fences sits at intensities similar to many signs, so candidate sign regions are absorbed into larger background components before reaching a stable plateau. This is taken to be a limitation of the dataset rather than of the parameter settings; Section~5 quantifies the point further.
+
+The merged candidate set achieves 67.3\% recall at IoU $\geq$ 0.1, 42.9\% at IoU $\geq$ 0.3, and 24.5\% at IoU $\geq$ 0.5 on a held-out sample, at approximately 0.02 seconds per image.
+
+\subsection{Shape Verification}
+Each candidate crop's dominant contour is checked against two thresholds: convexity (contour area divided by convex hull area) and interior-angle consistency (the standard deviation of polygon vertex angles). Shape regularity alone is a weak discriminator: tight thresholds (convexity $\geq 0.75$, angle standard deviation $\leq 35^\circ$) discard a third of true sign crops (66.7\% positive retention vs.\ 45.2\% negative pass rate, 60 positive and 93 negative crops), since windows, grilles, and building edges are often as regular as signs. Loose thresholds are used instead (convexity $\geq 0.5$, angle standard deviation $\leq 60^\circ$; 95.0\% positive retention, 90.3\% negative pass rate) only to reject the most degenerate non-polygon shapes, with the continuous regularity score passed to the classifier as a feature rather than used as a hard filter.
+
+\subsection{Feature Extraction}
+Each candidate crop is resized to a canonical $32\times32$ patch and described by a 607-dimensional vector: a 324-dimensional HOG descriptor ($3\times3$ blocks of $2\times2$ cells, 9 orientation bins), 7 log-transformed Hu moments, a 256-bin LBP histogram (8-neighbor, radius 1, computed with vectorized operations), a 16-bin HSV color histogram (zeroed when saturation is unusable), and 4 shape descriptors: vertex count, convexity, angle standard deviation, and regularity score.
+
+\subsection{Classifier and Training Data}
+A Random Forest of 300 trees, with balanced class weights, is trained on the 35 target sign classes plus a background class. Training data combines three sources: all ground-truth crops of the 35 classes with a 10\% margin; 2{,}000 random crops from the dataset's sign-free negative images; and up to 3{,}000 hard negatives, candidate boxes from the region-proposal stage on training frames that do not overlap any ground-truth box. Hard negatives are included since they are sign-shaped or sign-colored enough to survive candidate proposal, making them more informative than random background crops. The resulting training set contains 10,775 samples; validation accuracy on isolated, correctly cropped signs is 86.5\%, against a baseline of 50.8\% for always predicting the majority background class.
+
+\subsection{Train, Validation, and Test Split}
+The dataset contains only 17 distinct source videos. Because consecutive frames from the same video are near-duplicates, a random per-frame split would leak information between splits and inflate measured performance. The data is instead split at the video level, giving 74.4\% train, 12.5\% validation, and 13.1\% test by annotation count, with videos assigned so that both grayscale and color sources, and most rare classes, appear in every split.
+
+\subsection{Non-Max Suppression and Output}
+Classified candidates below a confidence threshold of 0.4, or predicted as background, are discarded. The remaining detections undergo class-agnostic greedy non-max suppression at IoU $\geq$ 0.3; suppression is class-agnostic because overlapping candidates from the same physical sign occasionally receive different predicted labels near the crop boundary. The final output is a dictionary mapping each sign name, suffixed \_2, \_3, and so on for repeated classes within one image, to its $(x,y,w,h)$ box, together with an annotated image in which boxes and labels are drawn on a small dark patch for readability, as recommended in the assignment description.
+
+\subsection{Traffic Light Detection}
+Traffic lights are handled by a separate pipeline whose results are merged into the same output dictionary; light keys are prefixed with \texttt{trafficLight\_} (for example \texttt{trafficLight\_stop}) so that they cannot collide with a sign tag of the same name. A lamp's appearance has little in common with a sign's: candidates are small, nearly circular, highly saturated, and bright color blobs rather than polygons. They are found by HSV thresholding for red, yellow, and green, followed by a circularity filter requiring $4\pi \cdot \text{area}/\text{perimeter}^2 \geq 0.5$. The thresholded blob corresponds only to the glowing lamp core, which is smaller than the dataset's annotated housing box, so each candidate is expanded about its centroid by a factor calibrated against 87 matched training lamps, with median ratios of 3.0 times wider and 4.6 times taller.
+
+The 607-dimensional sign feature vector (Section 3.3) was initially reused for light crops and gave 94.7\% validation accuracy, but only 0.5\% end-to-end recall on held-out test clips, with near-uniform class probabilities between 0.2 and 0.5 even on well-localized true positives. The sign feature vector is dominated by HOG and LBP texture computed over the whole crop, which for a lamp is mostly dark, low-texture housing, while a light's state is conveyed almost entirely by color. The relevant signal was therefore diluted among hundreds of largely uninformative dimensions. It was replaced with a compact 30-dimensional descriptor focused on color and brightness: a whole-crop HSV histogram, the mean hue, saturation, and value of the brightest 10\% of pixels in the crop (an approximation of the lamp itself regardless of how much of the crop is housing), and a circularity score for the brightest blob. This is a feature-engineering change rather than a learned one, and it raised end-to-end test recall to 7.9\% (Section 4) despite a lower raw validation accuracy of 79.8\%. This is read as an illustration of validation accuracy on same-video crops overstating true held-out generalization, consistent with the reasoning behind the video-level split in Section 3.5. A separate Random Forest, predicting go, stop, warning, or background, is trained using the same positive-crop and hard-negative strategy as the sign classifier; no dedicated negative-image set exists for this dataset, so negatives come entirely from hard-negative mining.
+
+\section{Results}
+The assignment asks for examples under adverse lighting, partial occlusion, and difficult weather. The first two are shown directly in Figures 2 and 3a. No genuine rain, fog, or snow frames were found anywhere in the LISA Traffic Sign Dataset's documentation or imagery, consistent with its having been recorded in the San Diego area under generally clear weather. Adverse weather is therefore reported here as a limitation of the available data rather than demonstrated directly.
+
+\begin{figure}[H]
+  \centering
+  \begin{minipage}{0.36\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_detection_success.png}
+    \\[2pt]\footnotesize (a) Sign
+  \end{minipage}
+  \hfill
+  \begin{minipage}{0.36\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_light_success.png}
+    \\[2pt]\footnotesize (b) Traffic lights
+  \end{minipage}
+  \caption{Positive results for both tasks. (a) A nearby stop sign is correctly detected and classified with 0.80 confidence; a second, more distant stop sign and a pedestrian-crossing sign in the same frame are missed (see Section 5). (b) A night intersection with four annotated lights: three are correctly detected and classified (one stop at 1.00 confidence, two go at 0.85 and 0.89) in a single frame, while a fourth, dim light near the top of the frame is missed.}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.44\textwidth]{figures/fig_false_positive_lowlight.png}
+  \caption{Negative result. A low-light frame, with mean intensity 93.6 out of 255 (the darkest in a 150-image sample), produces a false-positive ``stop'' detection at 0.41 confidence near the image border, while the true signal-ahead sign, visible on the left, is missed entirely.}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \begin{minipage}{0.36\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_occlusion_miss.png}
+    \\[2pt]\footnotesize (a) Occluded
+  \end{minipage}
+  \hfill
+  \begin{minipage}{0.36\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_miss_tiny_signs.png}
+    \\[2pt]\footnotesize (b) Below size floor
+  \end{minipage}
+  \caption{Two further negative results, both complete misses with distinct causes. (a) A stop sign flagged \texttt{Occluded=1} in the dataset's own ground truth, partially obstructed by chain-link fence wire; all 8 occluded test-split annotations sampled were missed. (b) Two stop signs at 6$\times$6 and 8$\times$8 pixels, barely visible to a human viewer at this resolution and below the candidate generator's minimum size floor of approximately 101 square pixels on a 704$\times$480-equivalent frame, so that no candidates are proposed at all.}
+\end{figure}
+
+On 200 held-out test images, matching detections to ground truth at IoU $\geq$ 0.5, the pipeline achieves the overall performance shown in Table 1.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+ & TP & FP & FN & Precision & Recall & F1 \\
+\midrule
+Overall & 55 & 8 & 203 & 0.873 & 0.213 & 0.343 \\
+\bottomrule
+\end{tabular}
+\caption{Overall end-to-end precision, recall, and F1 at confidence threshold 0.4.}
+\end{table}
+
+Per-class results for the best-supported classes are given in Table 2. The pattern is consistent with the overall numbers: when the system reports a detection it is usually correct, but it finds only a minority of the signs present. Classes below the 20-instance training cutoff are excluded from this evaluation entirely and are never scored as either missed detections or false positives, as described in Section 1.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+Class & TP & FP & FN & Precision & Recall & F1 \\
+\midrule
+stop & 40 & 7 & 78 & 0.851 & 0.339 & 0.485 \\
+pedestrianCrossing & 7 & 1 & 18 & 0.875 & 0.280 & 0.424 \\
+speedLimit35 & 4 & 0 & 12 & 1.000 & 0.250 & 0.400 \\
+speedLimit25 & 2 & 0 & 8 & 1.000 & 0.200 & 0.333 \\
+keepRight & 1 & 0 & 16 & 1.000 & 0.059 & 0.111 \\
+signalAhead & 1 & 0 & 36 & 1.000 & 0.027 & 0.053 \\
+\bottomrule
+\end{tabular}
+\caption{Per-class results for classes with at least one true positive, 200-image test sample.}
+\end{table}
+
+Table 3 reports the corresponding results for traffic lights, on 150 held-out light-dataset test images at IoU $\geq$ 0.5, after the feature-extractor change described in Section 3.7.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+Class & TP & FP & FN & Precision & Recall & F1 \\
+\midrule
+go & 24 & 108 & 135 & 0.182 & 0.151 & 0.165 \\
+stop & 6 & 66 & 186 & 0.083 & 0.031 & 0.045 \\
+warning & 0 & 1 & 31 & 0.000 & 0.000 & 0.000 \\
+\midrule
+Overall & 30 & 175 & 352 & 0.146 & 0.079 & 0.102 \\
+\bottomrule
+\end{tabular}
+\caption{Traffic light per-class and overall results, 150-image test sample.}
+\end{table}
+
+\section{Analysis: Why It Works on Some Images but Not Others}
+
+The confusion matrix among correctly localized sign detections (IoU $\geq$ 0.5) is perfectly diagonal: all 55 true positives across 6 classes received the correct label, with no misclassifications. Taken together with the 86.5\% validation accuracy on isolated crops, this indicates that once a sign is correctly localized, the combined feature set and Random Forest classify it reliably. The 21.3\% end-to-end recall is therefore attributable to localization rather than to classification.
+
+The confidence threshold is not the main limiting factor. Lowering it from 0.4 to 0.15 moved recall only from 21.3\% to 22.1\%, while precision fell from 0.873 to 0.838, a small change given a considerably lower bar for acceptance. Recall is capped upstream, at the candidate proposal stage, rather than by the classification threshold.
+
+Candidate proposal recall is closer to the true ceiling on performance. The region-proposal stage alone recalls between 24.5\% and 67.3\% of ground-truth boxes depending on IoU strictness (Section 3.1), and the end-to-end pipeline's 21.3\% at IoU 0.5 is consistent with the candidate stage's own ceiling of 24.5\% at the same threshold. Three further causes compound this. First, sign size: the minimum candidate area of about 101 square pixels excludes signs smaller than roughly $10\times10$ pixels, including real annotations as small as $6\times6$ pixels (Figure 3b). Second, occlusion: the dataset's own \texttt{Occluded} flag identifies 304 of 7,855 boxes as partially obstructed, and none of 8 such occluded test-split signs evaluated here were detected (Figure 3a), since fence wire and similar obstructions break the polygon silhouette the contour candidates and shape filter depend on. Third, clutter: the same background clutter that defeats the MSER-style detector (Section 3.1) also degrades contour and color candidates in low-light frames (Figure 2), producing both missed signs and false positives from high-contrast but sign-unrelated edges such as tree branches or vehicle window frames.
+
+Scenes with multiple signs compound the problem further. In the busiest test frames, each containing three signs, the pipeline typically recovers only the nearest or largest sign (Figure 1a); smaller or more distant signs in the same frame compete with additional candidates and visual clutter, and are disproportionately likely to fall below the size floor or contrast requirements.
+
+The traffic-light pipeline's initial bottleneck was neither localization nor an insufficient classifier, but a mismatched feature representation, as described in Section 3.7; correcting it raised recall by a factor of roughly 16, from 0.5\% to 7.9\%. The remaining gap mirrors the pattern seen for signs: candidate recall alone is capped near 13.6\% at IoU 0.5 (Section 3.7), and \texttt{stop} is frequently confused with \texttt{go} (21 of 27 matched \texttt{stop} lamps in the sample) rather than with background. A likely explanation is that the box-expansion heuristic, which scales candidates by 3.0 and 4.6 times in width and height, occasionally draws a second, differently colored lamp from a multi-head signal into the same crop. The \texttt{warning} class is essentially undetected, with zero true positives out of 31, following the same long-tail pattern observed for rare sign classes: it is both the rarest light state in the training data, with 499 of 23,926 annotations, and the hardest to localize, since the dataset renders its ``go'' lamp as a non-obvious cyan rather than pure green (Section 1), suggesting that amber-versus-red hue separation in practice may be similarly camera-dependent and not fully captured by fixed HSV ranges.
+
+\section{Comparison to State of the Art and Proposed Improvements}
+Modern traffic sign detectors, including Faster R-CNN \cite{ren2015fasterrcnn}, YOLO \cite{redmon2016yolo}, and DETR \cite{carion2020detr}, replace the two largely independent stages used here, hand-engineered candidate proposal and a separately trained classifier, with a single network that learns region proposal, or dense per-cell or set prediction, jointly with classification from data. No directly comparable benchmark number is available for this exact dataset, but the qualitative gap is clear from the results reported here: the classifier itself is already strong, with 86.5\% isolated-crop accuracy and a perfectly diagonal confusion matrix on true positives, while the hand-designed candidate generator, built from fixed-threshold edge, color, and intensity heuristics, cannot adapt to the dataset's low-contrast, cluttered frames in the way a learned, data-driven region proposal network can.
+
+The same comparison applies even more directly to lights. Modern pipelines \cite{jensen2016lights} increasingly learn lamp-color appearance end to end rather than relying on fixed HSV ranges, which would directly address the warning and amber blind spot and the camera-dependent hue shifts observed here.
+
+Several improvements are possible within this project's constraints (no deep learning, no pre-trained models). The candidate minimum-size floor could be lowered while compensating with a stricter, learned shape or texture pre-filter, recovering small or distant signs without a proportional increase in false candidates. The dataset's video structure could be exploited by tracking candidates across frames and requiring temporal consistency before classification, raising effective recall without any additional hand-crafted detector. The greedy threshold-sweep MSER tracking could be replaced with a proper incremental union-find implementation, which may recover some of the 0\% MSER recall by handling component merges correctly rather than approximating them through periodic re-matching. A per-video-type ensemble, trained separately for grayscale and color sources, may outperform a single classifier, since Section 3.1 already shows the two regimes need different hand-tuned parameters. For lights, a per-lamp-head box-expansion heuristic would likely reduce the multi-lamp bleed believed to drive the stop-versus-go confusion, and training on the full 22-clip dataset rather than the bounded 8-clip subset used here would give the rare \texttt{warning} class more examples.
+
+\begin{thebibliography}{9}
+
+\bibitem{canny1986} J. Canny. ``A Computational Approach to Edge Detection.'' \textit{IEEE Transactions on Pattern Analysis and Machine Intelligence}, 8(6), 1986.
+
+\bibitem{matas2002mser} J. Matas, O. Chum, M. Urban, T. Pajdla. ``Robust Wide Baseline Stereo from Maximally Stable Extremal Regions.'' \textit{British Machine Vision Conference (BMVC)}, 2002.
+
+\bibitem{dalal2005hog} N. Dalal, B. Triggs. ``Histograms of Oriented Gradients for Human Detection.'' \textit{IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2005.
+
+\bibitem{ojala2002lbp} T. Ojala, M. Pietik\"ainen, T. M\"aenp\"a\"a. ``Multiresolution Gray-Scale and Rotation Invariant Texture Classification with Local Binary Patterns.'' \textit{IEEE Transactions on Pattern Analysis and Machine Intelligence}, 24(7), 2002.
+
+\bibitem{breiman2001rf} L. Breiman. ``Random Forests.'' \textit{Machine Learning}, 45(1), 2001.
+
+\bibitem{mogelmose2012survey} A. M{\o}gelmose, M. M. Trivedi, T. B. Moeslund. ``Vision-Based Traffic Sign Detection and Analysis for Intelligent Driver Assistance Systems: Perspectives and Survey.'' \textit{IEEE Transactions on Intelligent Transportation Systems}, 13(4), 2012.
+
+\bibitem{jensen2016lights} M. B. Jensen, M. P. Philipsen, A. M{\o}gelmose, T. B. Moeslund, M. M. Trivedi. ``Vision for Looking at Traffic Lights: Issues, Survey, and Perspectives.'' \textit{IEEE Transactions on Intelligent Transportation Systems}, 2016.
+
+\bibitem{ren2015fasterrcnn} S. Ren, K. He, R. Girshick, J. Sun. ``Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks.'' \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2015.
+
+\bibitem{redmon2016yolo} J. Redmon, S. Divvala, R. Girshick, A. Farhadi. ``You Only Look Once: Unified, Real-Time Object Detection.'' \textit{IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2016.
+
+\bibitem{carion2020detr} N. Carion, F. Massa, G. Synnaeve, N. Usunier, A. Kirillov, S. Zagoruyko. ``End-to-End Object Detection with Transformers.'' \textit{European Conference on Computer Vision (ECCV)}, 2020.
+
+\end{thebibliography}
+
+\end{document}

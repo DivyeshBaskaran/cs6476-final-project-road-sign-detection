@@ -1,0 +1,16 @@
+archive/
+archive.zip
+archive2/
+scratch/
+Final Submission.zip
+.venv/
+data_samples/
+models/
+*.npy
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.DS_Store
+*.pkl
+*.npz
+.claude/
